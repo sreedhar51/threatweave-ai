@@ -1,0 +1,199 @@
+# Security review of each pull request, before it merges.
+#
+# It runs the diff review mode of the security-audit skill (https://github.com/cloudflare/security-audit-skill,
+# MIT) with Claude Code as the reviewer: one read-only pass over the change, a comment on the pull request,
+# and a failed check when a finding blocks. Adapted from diff-review/examples/github-actions.yml of the skill.
+#
+# Set up, once for each repository (or once for an organization):
+#   1. Add ONE secret (Settings > Secrets and variables > Actions):
+#        ANTHROPIC_API_KEY          an Anthropic API key (usage is billed to the API account), or
+#        CLAUDE_CODE_OAUTH_TOKEN    a token from `claude setup-token` (usage counts against the Claude plan).
+#      Without a secret the check fails and says so: a review that did not run is never a pass.
+#   2. To make the check block a merge, require the status check `review` on the default branch
+#      (Settings > Rules, or Branches > Branch protection). Do it after step 1.
+#
+# Optional repository variables (Settings > Secrets and variables > Actions > Variables):
+#   SECURITY_REVIEW_FAIL_ON        lowest severity that fails the check: critical, high (default), medium,
+#                                  low, or never (comment only; a good setting for the first week).
+#   SECURITY_REVIEW_MODEL          the model of the reviewer (default: claude-opus-5-5).
+#   SECURITY_REVIEW_SECOND_CHECK   "on" adds a second session that checks blocking findings of lower
+#                                  confidence. Use it with SECURITY_REVIEW_FAIL_ON = medium only.
+#
+# What does not get a review: draft pull requests (the review runs when the draft is marked ready), pull
+# requests from forks and from Dependabot (GitHub gives them no secrets), and changes that hold only
+# documentation, tests, lockfiles, or generated files.
+#
+# Do not change the trigger to `pull_request_target` with a checkout of the pull request head: that gives
+# untrusted code a privileged context.
+#
+# A `THREAT-MODEL.md` at the root of the repository, written by its owners, makes the review more precise
+# (THREAT-MODEL.md in the skill gives the format). It is optional.
+name: security-diff-review
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-diff-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  SKILL_REPO: cloudflare/security-audit-skill
+  SKILL_REF: 8304034de403082b389a20eeef0e19ad4bc2078c    # a full commit sha: update it by a reviewed change
+  CLAUDE_CODE_VERSION: "2.1.348"                          # the reviewer: update it by a reviewed change
+  REVIEW_MODEL: ${{ vars.SECURITY_REVIEW_MODEL || 'claude-opus-5-5' }}
+  FAIL_ON: ${{ vars.SECURITY_REVIEW_FAIL_ON || 'high' }}
+  SECOND_CHECK: ${{ vars.SECURITY_REVIEW_SECOND_CHECK || 'off' }}
+  MAX_DIFF_BYTES: "160000"                                # see "Diff budget" in DIFF-REVIEW.md of the skill
+
+jobs:
+  review:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository
+      && !github.event.pull_request.draft
+      && github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      gate: ${{ steps.verdicts.outputs.status || steps.gate.outputs.status }}
+    steps:
+      # The reviewer and the skill are installed before the checkout of the pull request, and outside it:
+      # no file of the change (an .npmrc, a git configuration) can change what is installed.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Install the reviewer and the skill
+        working-directory: ${{ runner.temp }}
+        run: |
+          npm install --global --no-audit --no-fund "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"
+          claude --version
+          git init --quiet "$RUNNER_TEMP/security-audit-skill"
+          git -C "$RUNNER_TEMP/security-audit-skill" fetch --quiet --depth 1 "https://github.com/$SKILL_REPO.git" "$SKILL_REF"
+          git -C "$RUNNER_TEMP/security-audit-skill" checkout --quiet FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/security-audit-skill" rev-parse HEAD)" = "$SKILL_REF"
+          echo "SKILL_DIR=$RUNNER_TEMP/security-audit-skill/skills/security-audit" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build the packet
+        id: packet
+        run: |
+          set +e
+          node "$SKILL_DIR/diff-review/build-packet.cjs" \
+            --base "origin/$GITHUB_BASE_REF" --out "$RUNNER_TEMP/review-packet.md" --meta "$RUNNER_TEMP/review-meta.json" \
+            --max-diff-bytes "$MAX_DIFF_BYTES"
+          status=$?
+          set -e
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          if [ "$status" -ne 0 ] && [ "$status" -ne 10 ]; then exit "$status"; fi
+      # One headless Claude Code session. It reads the prompt on stdin and prints its events on stdout.
+      # It has the tools Read, Grep, and Glob, on the files of the checkout only (not its .git directory):
+      # no shell, no write, no network, no skills, no tool servers, and none of the settings, hooks, or
+      # instruction files of the checkout.
+      # A reply that holds the model credential is thrown away: the gate then reports that the review
+      # was not completed.
+      - name: Write the reviewer command
+        if: steps.packet.outputs.status == '0'
+        run: |
+          echo '{"mcpServers":{}}' > "$RUNNER_TEMP/no-tool-servers.json"
+          cat > "$RUNNER_TEMP/review-agent.sh" <<'AGENT'
+          #!/usr/bin/env bash
+          # usage: review-agent.sh <output file>   (the prompt is on stdin)
+          set -u
+          out="$1"
+          : > "$out"
+          if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+            unset CLAUDE_CODE_OAUTH_TOKEN
+          elif [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
+            unset ANTHROPIC_API_KEY
+          else
+            echo "::error title=security-diff-review::No model credential. Add the repository secret ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN (see the header of .github/workflows/security-diff-review.yml)."
+            exit 0
+          fi
+          claude -p --model "$REVIEW_MODEL" --output-format stream-json --verbose --no-session-persistence \
+            --tools Read,Grep,Glob --disable-slash-commands --permission-mode dontAsk \
+            --allowedTools "Read(/$GITHUB_WORKSPACE/**)" \
+            --disallowedTools "Bash,WebFetch,WebSearch,Task,NotebookEdit,Write,Edit,MultiEdit,Read(/$GITHUB_WORKSPACE/.git/**)" \
+            --setting-sources user --strict-mcp-config --mcp-config "$RUNNER_TEMP/no-tool-servers.json" \
+            > "$out" || { echo "::error title=security-diff-review::The reviewer session failed."; : > "$out"; }
+          for secret in "${ANTHROPIC_API_KEY:-}" "${CLAUDE_CODE_OAUTH_TOKEN:-}"; do
+            if [ -n "$secret" ] && grep -qF -- "$secret" "$out"; then
+              echo "::error title=security-diff-review::The reply of the reviewer held the model credential. It is thrown away. Rotate the credential."
+              : > "$out"
+            fi
+          done
+          exit 0
+          AGENT
+      - name: Review
+        if: steps.packet.outputs.status == '0'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}               # the only secrets that the
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}   # reviewer gets
+        run: bash "$RUNNER_TEMP/review-agent.sh" "$RUNNER_TEMP/review-output.txt" < "$RUNNER_TEMP/review-packet.md"
+      - name: Gate
+        id: gate
+        if: steps.packet.outputs.status == '0'
+        run: |
+          check=()
+          if [ "$SECOND_CHECK" = "on" ]; then
+            check=(--check-packet "$RUNNER_TEMP/review-check.md" --packet "$RUNNER_TEMP/review-packet.md")
+          fi
+          set +e
+          node "$SKILL_DIR/diff-review/gate.cjs" \
+            --input "$RUNNER_TEMP/review-output.txt" --meta "$RUNNER_TEMP/review-meta.json" --repo . --fail-on "$FAIL_ON" \
+            --markdown "$RUNNER_TEMP/review-comment.md" --sarif "$RUNNER_TEMP/review.sarif" --github-annotations \
+            "${check[@]}"
+          echo "status=$?" >> "$GITHUB_OUTPUT"
+      # Status 3: findings block, and none of them has the confidence `high`. A second session checks them.
+      # When the session fails, the next step finds no verdicts and each finding blocks.
+      # Status 4: no finding blocks, but the packet did not hold every changed line. The job fails.
+      - name: Second check
+        if: steps.gate.outputs.status == '3'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: bash "$RUNNER_TEMP/review-agent.sh" "$RUNNER_TEMP/review-verdicts.txt" < "$RUNNER_TEMP/review-check.md"
+      - name: Gate with the verdicts
+        id: verdicts
+        if: steps.gate.outputs.status == '3'
+        run: |
+          set +e
+          node "$SKILL_DIR/diff-review/gate.cjs" \
+            --input "$RUNNER_TEMP/review-output.txt" --meta "$RUNNER_TEMP/review-meta.json" --repo . --fail-on "$FAIL_ON" \
+            --markdown "$RUNNER_TEMP/review-comment.md" --sarif "$RUNNER_TEMP/review.sarif" --github-annotations \
+            --verdicts "$RUNNER_TEMP/review-verdicts.txt"
+          echo "status=$?" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.packet.outputs.status == '0'
+        with:
+          name: security-diff-review
+          path: |
+            ${{ runner.temp }}/review-comment.md
+            ${{ runner.temp }}/review.sarif
+      - name: Pipeline status
+        if: steps.packet.outputs.status == '0' && (steps.verdicts.outputs.status || steps.gate.outputs.status) != '0'
+        run: exit 1
+
+  # Post the comment from a job that does not run the reviewer. It reads review-comment.md as data.
+  comment:
+    needs: review
+    if: always() && needs.review.result != 'skipped'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: security-diff-review
+        continue-on-error: true
+      - name: Post
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          test -s review-comment.md || exit 0
+          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file review-comment.md
